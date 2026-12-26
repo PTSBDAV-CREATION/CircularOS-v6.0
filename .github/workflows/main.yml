@@ -1,0 +1,120 @@
+name: Build Circular OS 6.0 ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      squash_comp:
+        description: "SquashFS compression (zstd = faster boot, xz = smaller ISO)"
+        required: false
+        default: "zstd"
+        type: choice
+        options:
+          - zstd
+          - xz
+      zip_filename:
+        description: "Optional zip filename in repo (leave blank to auto-detect latest circular-os*.zip)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          df -h
+
+      - name: Locate or unzip Circular OS 6.0 project
+        id: locate
+        env:
+          INPUT_ZIP: ${{ inputs.zip_filename }}
+        run: |
+          if [ -n "$INPUT_ZIP" ] && [ -f "$INPUT_ZIP" ]; then
+            ZIP="$INPUT_ZIP"
+          elif [ -f "build/build-iso.sh" ]; then
+            echo "proj_dir=." >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ -f "circular-os/build/build-iso.sh" ]; then
+            echo "proj_dir=circular-os" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            ZIP="$(ls -t circular-os*.zip 2>/dev/null | head -1 || true)"
+          fi
+
+          if [ -z "${ZIP:-}" ]; then
+            echo "ERROR: Could not find build/build-iso.sh or circular-os*.zip in repository." >&2
+            ls -la
+            exit 1
+          fi
+
+          echo "Extracting $ZIP ..."
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -q "$ZIP" -d extracted
+          FOUND="$(find extracted -maxdepth 3 -name build-iso.sh | head -1)"
+          if [ -z "$FOUND" ]; then
+            echo "ERROR: build-iso.sh not found inside $ZIP." >&2
+            exit 1
+          fi
+          PROJ_DIR="$(dirname "$(dirname "$FOUND")")"
+          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Normalize permissions & verify Circular OS 6.0 project
+        run: |
+          PROJ="${{ steps.locate.outputs.proj_dir }}"
+          chmod +x "$PROJ"/build/*.sh "$PROJ"/src/scripts/* "$PROJ"/tests/verify_project.py
+          chmod 600 "$PROJ"/config/overlay/etc/netplan/*.yaml
+          chmod 440 "$PROJ"/config/overlay/etc/sudoers.d/circular-wireless || true
+          python3 "$PROJ/tests/verify_project.py"
+
+      - name: Install ISO build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            debootstrap squashfs-tools xorriso isolinux syslinux-common \
+            grub-efi-amd64-bin grub-common mtools dosfstools ubuntu-keyring
+
+      - name: Build Circular OS 6.0 hybrid BIOS/UEFI ISO
+        env:
+          SQUASH_COMP_INPUT: ${{ inputs.squash_comp }}
+        run: |
+          cd "${{ steps.locate.outputs.proj_dir }}"
+          if [ -n "$SQUASH_COMP_INPUT" ]; then
+            sed -i "s/^SQUASH_COMP=.*/SQUASH_COMP=\"$SQUASH_COMP_INPUT\"/" build/config.env
+          fi
+          sudo env MTOOLS_SKIP_CHECK=1 bash build/build-iso.sh
+
+      - name: Write build summary
+        run: |
+          OUT="${{ steps.locate.outputs.proj_dir }}/out"
+          {
+            echo "## Circular OS 6.0 ISO Build Complete"
+            echo ""
+            echo "### Artifacts"
+            echo '```'
+            ls -lh "$OUT"
+            echo '```'
+            echo "### SHA256 Checksums"
+            echo '```'
+            cat "$OUT/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: circular-os-v6.0-ubuntu-noble-iso
+          path: |
+            ${{ steps.locate.outputs.proj_dir }}/out/*.iso
+            ${{ steps.locate.outputs.proj_dir }}/out/filesystem.manifest
+            ${{ steps.locate.outputs.proj_dir }}/out/SHA256SUMS
+          retention-days: 14
